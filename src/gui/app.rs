@@ -5,10 +5,10 @@ use crate::models::{DiffEntry, PackageKind, PackageManager, PackageStatus, SyncF
 use crate::scan;
 use crate::sync_file::{
     acknowledge_package, ignore_package_globally, ignore_package_here, mark_install_action,
-    merge_scan, set_package_favorite, set_package_notes, unignore_package, FileSyncStore,
-    SyncStore,
+    merge_scan, merge_sync_documents, set_package_favorite, set_package_notes, unignore_package,
+    FileSyncStore, SyncStore,
 };
-use crate::sync_store;
+use crate::sync_store::{self, is_sync_conflict};
 use chrono::{DateTime, Utc};
 use eframe::egui::{self, Align2, Color32, RichText, Vec2};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
@@ -112,12 +112,18 @@ enum Dialog {
 
 /// Delay before the first automatic sync after the app starts (covers login/boot settle).
 const STARTUP_SYNC_DELAY: Duration = Duration::from_secs(5 * 60);
+/// Idle wait after a local edit before pushing to the sync store.
+const PUSH_DEBOUNCE: Duration = Duration::from_secs(5 * 60);
 /// How often to re-apply the XDG autostart entry while the app is running.
 const AUTOSTART_RECHECK: Duration = Duration::from_secs(60 * 60);
+/// Max pull→merge→save attempts when the store reports an etag conflict.
+const MAX_CONFLICT_RETRIES: u32 = 3;
 
 pub struct LuxSyncApp {
     config: AppConfig,
     sync: SyncFile,
+    /// Last successfully synced document (merge base for conflict recovery).
+    base_sync: SyncFile,
     entries: Vec<DiffEntry>,
     sync_path_text: String,
     machine_name_text: String,
@@ -132,6 +138,8 @@ pub struct LuxSyncApp {
     sort_mode: SortMode,
     search: String,
     dirty: bool,
+    /// When set, a debounced push is due at this instant.
+    pending_push_at: Option<Instant>,
     dialog: Option<Dialog>,
     notes_draft: String,
     expanded_notes: HashSet<String>,
@@ -185,6 +193,7 @@ impl LuxSyncApp {
         let mut app = Self {
             config,
             sync: SyncFile::default(),
+            base_sync: SyncFile::default(),
             entries: Vec::new(),
             sync_path_text,
             machine_name_text,
@@ -202,6 +211,7 @@ impl LuxSyncApp {
             sort_mode: SortMode::Name,
             search: String::new(),
             dirty: false,
+            pending_push_at: None,
             dialog: None,
             notes_draft: String::new(),
             expanded_notes: HashSet::new(),
@@ -218,7 +228,7 @@ impl LuxSyncApp {
                 app.status_message = format!("Autostart setup: {err:#}");
             }
         }
-        if app.config.sync_path.is_some() {
+        if app.has_sync_target() {
             app.reload_sync_file();
         }
         app
@@ -237,24 +247,64 @@ impl LuxSyncApp {
         self.sync_path().map(FileSyncStore::new)
     }
 
+    /// Prefer encrypted LuxSync Cloud when entitled; otherwise the local sync file.
+    fn open_active_store(&self) -> Result<Box<dyn SyncStore>, String> {
+        if let Some(backend) = sync_store::cloud_backend() {
+            if backend.account_status().entitled {
+                return backend.open_store().map_err(|err| format!("{err:#}"));
+            }
+        }
+        match self.file_store() {
+            Some(store) => Ok(Box::new(store)),
+            None => Err(
+                "Set a sync file path in Settings, or sign in to LuxSync Cloud.".into(),
+            ),
+        }
+    }
+
+    fn sync_target_label(&self) -> String {
+        if let Some(backend) = sync_store::cloud_backend() {
+            if backend.account_status().entitled {
+                return "LuxSync Cloud".into();
+            }
+        }
+        self.sync_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(no sync target)".into())
+    }
+
+    fn has_sync_target(&self) -> bool {
+        if let Some(backend) = sync_store::cloud_backend() {
+            if backend.account_status().entitled {
+                return true;
+            }
+        }
+        self.sync_path().is_some()
+    }
+
     fn reload_sync_file(&mut self) {
-        let Some(store) = self.file_store() else {
-            self.status_message = "Set a sync file path first.".into();
-            return;
+        let store = match self.open_active_store() {
+            Ok(store) => store,
+            Err(err) => {
+                self.status_message = err;
+                return;
+            }
         };
-        let path_display = store.path().display().to_string();
+        let label = self.sync_target_label();
         match store.load() {
             Ok(sync) => {
-                self.sync = sync;
+                self.sync = sync.clone();
+                self.base_sync = sync;
                 let filled = scan::fill_missing_display_names(&mut self.sync);
                 self.recompute_diff();
                 if filled > 0 {
-                    let _ = self.save_sync_quiet();
+                    self.mark_pending_push();
                     self.status_message =
-                        format!("Loaded {path_display} — added {filled} readable names");
+                        format!("Loaded {label} — added {filled} readable names (sync pending)");
                 } else {
                     self.dirty = false;
-                    self.status_message = format!("Loaded {path_display}");
+                    self.pending_push_at = None;
+                    self.status_message = format!("Loaded {label}");
                 }
             }
             Err(err) => self.status_message = format!("Load failed: {err:#}"),
@@ -284,87 +334,154 @@ impl LuxSyncApp {
         }
     }
 
-    fn save_sync_quiet(&mut self) -> bool {
-        let Some(store) = self.file_store() else {
-            self.dirty = true;
-            self.status_message =
-                "Changes pending — set a sync file path in Settings.".into();
+    /// Mark in-memory edits dirty and schedule a debounced push.
+    fn mark_pending_push(&mut self) {
+        self.dirty = true;
+        self.pending_push_at = Some(Instant::now() + PUSH_DEBOUNCE);
+        let mins = PUSH_DEBOUNCE.as_secs() / 60;
+        if !self.status_message.starts_with("Changes pending") {
+            self.status_message = format!("Changes pending — syncing in ~{mins}m");
+        }
+    }
+
+    /// Pull remote, three-way merge with local edits, optionally rescan, then save.
+    ///
+    /// Retries on etag conflicts. Returns `true` on success.
+    fn flush_pending_sync(&mut self, scan: bool) -> bool {
+        if !self.has_sync_target() {
+            self.mark_flush_failed(
+                "Changes pending — set a sync file path or sign in to LuxSync Cloud.".into(),
+            );
             return false;
-        };
-        match store.save(&self.sync) {
-            Ok(()) => {
-                self.dirty = false;
-                true
+        }
+
+        let mut attempts = 0u32;
+        loop {
+            let store = match self.open_active_store() {
+                Ok(store) => store,
+                Err(err) => {
+                    self.mark_flush_failed(format!("Changes pending — {err}"));
+                    return false;
+                }
+            };
+
+            let remote = match store.load() {
+                Ok(sync) => sync,
+                Err(err) => {
+                    self.mark_flush_failed(format!("Sync load failed: {err:#}"));
+                    return false;
+                }
+            };
+
+            let mut merged = merge_sync_documents(&self.base_sync, &self.sync, &remote);
+
+            if scan {
+                match scan::scan_all() {
+                    Ok(scanned) => {
+                        merge_scan(
+                            &mut merged,
+                            self.config.machine_id,
+                            &self.config.machine_name,
+                            &scanned,
+                        );
+                    }
+                    Err(err) => {
+                        self.mark_flush_failed(format!("Scan failed: {err:#}"));
+                        return false;
+                    }
+                }
+                self.sync = merged;
+                self.apply_pending_install_times();
+                merged = self.sync.clone();
+                let _ = scan::fill_missing_display_names(&mut merged);
             }
-            Err(err) => {
-                self.dirty = true;
-                self.status_message = format!("Save failed: {err:#}");
-                false
+
+            match store.save(&merged) {
+                Ok(()) => {
+                    self.sync = merged.clone();
+                    self.base_sync = merged;
+                    self.dirty = false;
+                    self.pending_push_at = None;
+                    self.recompute_diff();
+                    if scan {
+                        self.last_auto_sync = Some(Instant::now());
+                    } else {
+                        self.status_message =
+                            format!("Synced · {}", self.sync_target_label());
+                    }
+                    return true;
+                }
+                Err(err) if is_sync_conflict(&err) && attempts < MAX_CONFLICT_RETRIES => {
+                    attempts += 1;
+                    // Keep merged local working copy; retry with fresh remote.
+                    self.sync = merged;
+                    continue;
+                }
+                Err(err) => {
+                    self.mark_flush_failed(format!("Sync save failed: {err:#}"));
+                    return false;
+                }
             }
         }
     }
 
-    /// Reload shared sync file, rescan this machine, merge, and autosave.
+    fn mark_flush_failed(&mut self, message: String) {
+        self.dirty = true;
+        // Avoid retrying every frame when the due time is already past.
+        self.pending_push_at = Some(Instant::now() + PUSH_DEBOUNCE);
+        self.status_message = message;
+    }
+
+    /// Reload shared sync document, rescan this machine, merge, and save immediately.
     fn refresh(&mut self) {
-        let Some(store) = self.file_store() else {
-            self.status_message = "Set a sync file path in Settings first.".into();
+        if !self.has_sync_target() {
+            self.status_message =
+                "Set a sync file path in Settings, or sign in to LuxSync Cloud.".into();
             self.dialog = Some(Dialog::Settings);
             return;
-        };
-        let path_display = store.path().display().to_string();
+        }
+        let label = self.sync_target_label();
         self.persist_config();
 
-        // Pull latest from disk first so other machines' edits aren't overwritten.
-        match store.load() {
-            Ok(sync) => self.sync = sync,
-            Err(err) => {
-                self.status_message = format!("Load before refresh failed: {err:#}");
-                return;
-            }
-        }
-
-        match scan::scan_all() {
-            Ok(scanned) => {
-                let count = scanned.len();
-                merge_scan(
-                    &mut self.sync,
-                    self.config.machine_id,
-                    &self.config.machine_name,
-                    &scanned,
-                );
-                self.apply_pending_install_times();
-                let _ = scan::fill_missing_display_names(&mut self.sync);
-                if self.save_sync_quiet() {
-                    self.recompute_diff();
-                    self.last_auto_sync = Some(Instant::now());
-                    let apps = self
-                        .entries
-                        .iter()
-                        .filter(|e| e.kind == PackageKind::Application)
-                        .count();
-                    self.status_message = format!(
-                        "Refreshed — {count} packages ({apps} apps) · {path_display}"
-                    );
-                }
-            }
-            Err(err) => self.status_message = format!("Scan failed: {err:#}"),
+        if self.flush_pending_sync(true) {
+            let count = self.sync.packages.len();
+            let apps = self
+                .entries
+                .iter()
+                .filter(|e| e.kind == PackageKind::Application)
+                .count();
+            self.status_message =
+                format!("Refreshed — {count} packages ({apps} apps) · {label}");
         }
     }
 
     fn tick_auto_sync(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
+        let mut next_wake: Option<Duration> = None;
+
+        if let Some(due) = self.pending_push_at {
+            if now >= due {
+                let _ = self.flush_pending_sync(false);
+            } else {
+                next_wake = Some(due.saturating_duration_since(now));
+            }
+        }
 
         if !self.initial_auto_sync_done {
             let due_at = self.started_at + STARTUP_SYNC_DELAY;
             if now >= due_at {
                 self.initial_auto_sync_done = true;
-                if self.sync_path().is_some() {
+                if self.has_sync_target() {
                     self.refresh();
                 } else {
                     self.last_auto_sync = Some(now);
                 }
             } else {
-                ctx.request_repaint_after(due_at.saturating_duration_since(now));
+                let wait = due_at.saturating_duration_since(now);
+                next_wake = Some(next_wake.map_or(wait, |w| w.min(wait)));
+                if let Some(wait) = next_wake {
+                    ctx.request_repaint_after(wait);
+                }
                 return;
             }
         }
@@ -373,14 +490,19 @@ impl LuxSyncApp {
         let last = self.last_auto_sync.unwrap_or(self.started_at);
         let next = last + interval;
         if now >= next {
-            if self.sync_path().is_some() {
+            if self.has_sync_target() {
                 self.refresh();
             } else {
                 self.last_auto_sync = Some(now);
             }
-            ctx.request_repaint_after(interval);
+            next_wake = Some(next_wake.map_or(interval, |w| w.min(interval)));
         } else {
-            ctx.request_repaint_after(next.saturating_duration_since(now));
+            let wait = next.saturating_duration_since(now);
+            next_wake = Some(next_wake.map_or(wait, |w| w.min(wait)));
+        }
+
+        if let Some(wait) = next_wake {
+            ctx.request_repaint_after(wait);
         }
     }
 
@@ -428,9 +550,8 @@ impl LuxSyncApp {
     fn acknowledge(&mut self, key: &str) {
         acknowledge_package(&mut self.sync, key, self.config.machine_id);
         self.recompute_diff();
-        if self.save_sync_quiet() {
-            self.status_message = "Acknowledged.".into();
-        }
+        self.mark_pending_push();
+        self.status_message = "Acknowledged — sync pending.".into();
     }
 
     fn open_ignore_dialog(&mut self, entry: &DiffEntry) {
@@ -452,35 +573,31 @@ impl LuxSyncApp {
         ignore_package_here(&mut self.sync, key, self.config.machine_id);
         self.dialog = None;
         self.recompute_diff();
-        if self.save_sync_quiet() {
-            self.status_message = format!("Ignored {name} on this computer.");
-        }
+        self.mark_pending_push();
+        self.status_message = format!("Ignored {name} on this computer — sync pending.");
     }
 
     fn apply_ignore_globally(&mut self, key: &str, name: &str) {
         ignore_package_globally(&mut self.sync, key, self.config.machine_id);
         self.dialog = None;
         self.recompute_diff();
-        if self.save_sync_quiet() {
-            self.status_message = format!("Ignored {name} on all computers.");
-        }
+        self.mark_pending_push();
+        self.status_message = format!("Ignored {name} on all computers — sync pending.");
     }
 
     fn apply_unignore(&mut self, key: &str, name: &str) {
         unignore_package(&mut self.sync, key, self.config.machine_id);
         self.recompute_diff();
-        if self.save_sync_quiet() {
-            self.status_message = format!("Stopped ignoring {name}.");
-        }
+        self.mark_pending_push();
+        self.status_message = format!("Stopped ignoring {name} — sync pending.");
     }
 
     fn save_notes(&mut self, key: &str, name: &str) {
         set_package_notes(&mut self.sync, key, self.notes_draft.clone());
         self.dialog = None;
         self.recompute_diff();
-        if self.save_sync_quiet() {
-            self.status_message = format!("Saved notes for {name}.");
-        }
+        self.mark_pending_push();
+        self.status_message = format!("Saved notes for {name} — sync pending.");
     }
 
     fn passes_machine_filter(&self, entry: &DiffEntry) -> bool {
@@ -634,13 +751,12 @@ impl LuxSyncApp {
     fn toggle_favorite(&mut self, key: &str, currently: bool) {
         set_package_favorite(&mut self.sync, key, !currently);
         self.recompute_diff();
-        if self.save_sync_quiet() {
-            self.status_message = if currently {
-                "Removed from favorites.".into()
-            } else {
-                "Added to favorites.".into()
-            };
-        }
+        self.mark_pending_push();
+        self.status_message = if currently {
+            "Removed from favorites — sync pending.".into()
+        } else {
+            "Added to favorites — sync pending.".into()
+        };
     }
 
     fn show_dialogs(&mut self, ctx: &egui::Context) {
@@ -857,7 +973,7 @@ impl LuxSyncApp {
                         ui.label(RichText::new("Sync file").strong());
                         ui.label(
                             RichText::new(
-                                "Shared JSON used across your computers (autosaved on every change).",
+                                "Shared JSON used across your computers (syncs a few minutes after edits, or immediately on Refresh).",
                             )
                             .small()
                             .weak(),
@@ -877,24 +993,19 @@ impl LuxSyncApp {
                         ui.add_space(14.0);
                         ui.label(RichText::new("LuxSync Cloud").strong());
                         if let Some(backend) = sync_store::cloud_backend() {
-                            if backend.has_entitlement() {
+                            let account = backend.account_status();
+                            ui.label(
+                                RichText::new(format!("Current plan: {}", account.label))
+                                    .small()
+                                    .weak(),
+                            );
+                            if account.entitled {
                                 ui.label(
                                     RichText::new("Cloud sync is active for this account.")
                                         .small()
                                         .weak(),
                                 );
-                                if ui.button("Sign out of cloud").clicked() {
-                                    match backend.sign_out() {
-                                        Ok(()) => {
-                                            self.status_message = "Signed out of LuxSync Cloud.".into()
-                                        }
-                                        Err(err) => {
-                                            self.status_message =
-                                                format!("Cloud sign-out failed: {err:#}")
-                                        }
-                                    }
-                                }
-                            } else {
+                            } else if !account.signed_in {
                                 ui.label(
                                     RichText::new(
                                         "Sign in to use hosted sync (requires an active subscription).",
@@ -902,7 +1013,39 @@ impl LuxSyncApp {
                                     .small()
                                     .weak(),
                                 );
-                                if ui.button("Sign in to LuxSync Cloud…").clicked() {
+                            }
+                            ui.horizontal(|ui| {
+                                if account.can_manage_subscription
+                                    && ui.button("Manage subscription").clicked()
+                                {
+                                    match backend.manage_subscription() {
+                                        Ok(()) => {
+                                            self.status_message =
+                                                "Opened subscription portal in your browser.".into()
+                                        }
+                                        Err(err) => {
+                                            self.status_message =
+                                                format!("Could not open subscription portal: {err:#}")
+                                        }
+                                    }
+                                }
+                                if account.entitled {
+                                    if ui.button("Sign out of cloud").clicked() {
+                                        if self.dirty {
+                                            let _ = self.flush_pending_sync(false);
+                                        }
+                                        match backend.sign_out() {
+                                            Ok(()) => {
+                                                self.status_message =
+                                                    "Signed out of LuxSync Cloud.".into()
+                                            }
+                                            Err(err) => {
+                                                self.status_message =
+                                                    format!("Cloud sign-out failed: {err:#}")
+                                            }
+                                        }
+                                    }
+                                } else if ui.button("Sign in to LuxSync Cloud…").clicked() {
                                     match backend.sign_in() {
                                         Ok(()) => {
                                             self.status_message =
@@ -914,7 +1057,7 @@ impl LuxSyncApp {
                                         }
                                     }
                                 }
-                            }
+                            });
                         } else {
                             ui.label(
                                 RichText::new(
@@ -996,6 +1139,9 @@ impl LuxSyncApp {
 
 impl eframe::App for LuxSyncApp {
     fn on_exit(&mut self) {
+        if self.dirty {
+            let _ = self.flush_pending_sync(false);
+        }
         let _ = self.persist_config();
     }
 
@@ -1023,7 +1169,17 @@ impl eframe::App for LuxSyncApp {
                         self.refresh();
                     }
                     if self.dirty {
-                        ui.colored_label(Color32::from_rgb(200, 140, 40), "Unsaved");
+                        let label = if let Some(due) = self.pending_push_at {
+                            let secs = due.saturating_duration_since(Instant::now()).as_secs();
+                            if secs >= 60 {
+                                format!("Pending ~{}m", (secs + 59) / 60)
+                            } else {
+                                format!("Pending ~{secs}s")
+                            }
+                        } else {
+                            "Unsaved".into()
+                        };
+                        ui.colored_label(Color32::from_rgb(200, 140, 40), label);
                     }
                 });
             });
@@ -1339,7 +1495,7 @@ impl LuxSyncApp {
                                     }
                                 }
                                 self.recompute_diff();
-                                let _ = self.save_sync_quiet();
+                                self.mark_pending_push();
                             }
 
                             if open_install_cmd {
