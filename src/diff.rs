@@ -2,15 +2,24 @@ use crate::kind;
 use crate::models::{
     DiffEntry, Package, PackageKind, PackageManager, PackageStatus, SyncFile,
 };
+use chrono::{DateTime, Duration, Utc};
 use std::cmp::Ordering;
 use std::process::Command;
 use uuid::Uuid;
 
-pub fn build_diff(sync: &SyncFile, machine_id: Uuid) -> Vec<DiffEntry> {
+/// Fallback window when a package has no install date: only treat sync timestamps
+/// as "new" if they fall within this many days.
+const SYNC_FALLBACK_MAX_AGE: Duration = Duration::days(3);
+
+pub fn build_diff(
+    sync: &SyncFile,
+    machine_id: Uuid,
+    new_since: DateTime<Utc>,
+) -> Vec<DiffEntry> {
     let mut entries = Vec::new();
 
     for pkg in sync.packages.values() {
-        entries.push(classify(sync, pkg, machine_id));
+        entries.push(classify(sync, pkg, machine_id, new_since));
     }
 
     entries.sort_by(|a, b| {
@@ -43,7 +52,12 @@ fn status_rank(status: PackageStatus) -> u8 {
     }
 }
 
-fn classify(sync: &SyncFile, pkg: &Package, machine_id: Uuid) -> DiffEntry {
+fn classify(
+    sync: &SyncFile,
+    pkg: &Package,
+    machine_id: Uuid,
+    new_since: DateTime<Utc>,
+) -> DiffEntry {
     let local = pkg.states.get(&machine_id);
     let machine_count = pkg.states.len();
     let ignored = pkg.is_ignored_on(machine_id);
@@ -51,10 +65,15 @@ fn classify(sync: &SyncFile, pkg: &Package, machine_id: Uuid) -> DiffEntry {
 
     let (newest_version, newest_machine_name) = newest_elsewhere(sync, pkg, machine_id);
 
+    let event_time = package_event_time(pkg);
+    let is_new = !acknowledged
+        && event_time
+            .map(|t| t > new_since)
+            .unwrap_or(false);
+
     let status = if ignored {
         PackageStatus::Ignored
-    } else if !acknowledged {
-        // Remains "new" until viewed/acknowledged on this machine (or ignored).
+    } else if is_new {
         PackageStatus::New
     } else if let Some(local_state) = local {
         if let Some(ref remote_ver) = newest_version {
@@ -95,6 +114,49 @@ fn classify(sync: &SyncFile, pkg: &Package, machine_id: Uuid) -> DiffEntry {
         ignored_globally: pkg.ignored_globally,
         favorite: pkg.favorite,
         installed_at,
+    }
+}
+
+/// Resolve when a package "appeared" for New classification.
+///
+/// 1. Most recent `installed_at` across all machines.
+/// 2. Else newest `updated_at` / `last_seen`, only if within the last 3 days.
+/// 3. Else `first_seen_at`, same 3-day guard.
+fn package_event_time(pkg: &Package) -> Option<DateTime<Utc>> {
+    let mut best_install: Option<DateTime<Utc>> = None;
+    for state in pkg.states.values() {
+        if let Some(at) = state.installed_at {
+            best_install = Some(match best_install {
+                Some(prev) => prev.max(at),
+                None => at,
+            });
+        }
+    }
+    if best_install.is_some() {
+        return best_install;
+    }
+
+    let now = Utc::now();
+    let earliest_ok = now - SYNC_FALLBACK_MAX_AGE;
+
+    let mut best_sync: Option<DateTime<Utc>> = None;
+    for state in pkg.states.values() {
+        let candidate = state.updated_at.unwrap_or(state.last_seen);
+        best_sync = Some(match best_sync {
+            Some(prev) => prev.max(candidate),
+            None => candidate,
+        });
+    }
+    if let Some(t) = best_sync {
+        if t >= earliest_ok {
+            return Some(t);
+        }
+    }
+
+    if pkg.first_seen_at >= earliest_ok {
+        Some(pkg.first_seen_at)
+    } else {
+        None
     }
 }
 
@@ -182,4 +244,3 @@ fn compare_dotted(a: &str, b: &str) -> Ordering {
     }
     a.cmp(b)
 }
-

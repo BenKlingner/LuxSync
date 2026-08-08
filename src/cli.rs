@@ -96,7 +96,11 @@ fn run_diff(file: Option<PathBuf>) -> anyhow::Result<()> {
     let (cfg, path) = load_cfg_and_path(file)?;
     let store = FileSyncStore::new(path);
     let sync = store.load()?;
-    let entries = build_diff(&sync, cfg.machine_id);
+    let now = chrono::Utc::now();
+    let new_since = cfg
+        .last_ui_open_at
+        .unwrap_or_else(|| now - chrono::Duration::days(3));
+    let entries = build_diff(&sync, cfg.machine_id, new_since);
     if entries.is_empty() {
         println!(
             "No packages in sync file yet. Run: luxsync scan --file {}",

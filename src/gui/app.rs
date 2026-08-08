@@ -14,6 +14,7 @@ use eframe::egui::{self, Align2, Color32, RichText, Vec2};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -151,6 +152,10 @@ pub struct LuxSyncApp {
     last_auto_sync: Option<Instant>,
     last_autostart_check: Instant,
     refresh_icon: egui::TextureHandle,
+    /// Background cloud sign-in (must not block the UI thread — that freezes/crashes egui).
+    cloud_sign_in_rx: Option<mpsc::Receiver<Result<String, String>>>,
+    /// Packages with event time after this count as New for this UI session.
+    session_new_since: DateTime<Utc>,
 }
 
 impl LuxSyncApp {
@@ -171,7 +176,7 @@ impl LuxSyncApp {
                     .with_mipmap_mode(Some(egui::TextureFilter::Linear)),
             )
         };
-        let (config, load_msg) = match config::load_config() {
+        let (mut config, load_msg) = match config::load_config() {
             Ok(cfg) => (cfg, None),
             Err(err) => (
                 AppConfig::default(),
@@ -181,6 +186,14 @@ impl LuxSyncApp {
                 )),
             ),
         };
+        let ui_now = Utc::now();
+        let session_new_since = config
+            .last_ui_open_at
+            .unwrap_or_else(|| ui_now - chrono::Duration::days(3));
+        config.last_ui_open_at = Some(ui_now);
+        if let Err(err) = config::save_config(&config) {
+            eprintln!("Could not save last UI open time: {err:#}");
+        }
         let sync_path_text = config
             .sync_path
             .as_ref()
@@ -203,7 +216,7 @@ impl LuxSyncApp {
                     config::config_path_display()
                 )
             }),
-            filter: FilterTab::Installed,
+            filter: FilterTab::Missing,
             kind_filter: KindFilter::Applications,
             machine_filter: HashSet::new(),
             manager_filter: HashSet::new(),
@@ -222,6 +235,8 @@ impl LuxSyncApp {
             last_auto_sync: None,
             last_autostart_check: now,
             refresh_icon,
+            cloud_sign_in_rx: None,
+            session_new_since,
         };
         if let Err(err) = config::ensure_autostart(app.config.launch_at_startup) {
             if !had_load_error {
@@ -312,7 +327,7 @@ impl LuxSyncApp {
     }
 
     fn recompute_diff(&mut self) {
-        self.entries = build_diff(&self.sync, self.config.machine_id);
+        self.entries = build_diff(&self.sync, self.config.machine_id, self.session_new_since);
     }
 
     fn persist_config(&mut self) -> bool {
@@ -452,6 +467,33 @@ impl LuxSyncApp {
                 .count();
             self.status_message =
                 format!("Refreshed — {count} packages ({apps} apps) · {label}");
+        }
+    }
+
+    fn poll_cloud_sign_in(&mut self, ctx: &egui::Context) {
+        let result = match self.cloud_sign_in_rx.as_ref() {
+            None => return,
+            Some(rx) => rx.try_recv(),
+        };
+        match result {
+            Ok(Ok(msg)) => {
+                self.cloud_sign_in_rx = None;
+                self.status_message = msg;
+                if self.has_sync_target() {
+                    self.refresh();
+                }
+            }
+            Ok(Err(err)) => {
+                self.cloud_sign_in_rx = None;
+                self.status_message = format!("Cloud sign-in failed: {err}");
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.cloud_sign_in_rx = None;
+                self.status_message = "Cloud sign-in failed: background task ended.".into();
+            }
         }
     }
 
@@ -704,6 +746,8 @@ impl LuxSyncApp {
     }
 
     fn count_for_status(&self, tab: FilterTab) -> usize {
+        // New/Missing badges show totals across all kinds.
+        let ignore_kind = matches!(tab, FilterTab::New | FilterTab::Missing);
         self.entries
             .iter()
             .filter(|e| {
@@ -711,7 +755,9 @@ impl LuxSyncApp {
                     FilterTab::Favorites => e.favorite,
                     other => other.matches(e.status),
                 };
-                status_ok && self.kind_filter.matches(e.kind) && self.passes_extra_filters(e)
+                status_ok
+                    && (ignore_kind || self.kind_filter.matches(e.kind))
+                    && self.passes_extra_filters(e)
             })
             .count()
     }
@@ -1046,15 +1092,25 @@ impl LuxSyncApp {
                                         }
                                     }
                                 } else if ui.button("Sign in to LuxSync Cloud…").clicked() {
-                                    match backend.sign_in() {
-                                        Ok(()) => {
-                                            self.status_message =
-                                                "Cloud sign-in started in your browser.".into()
-                                        }
-                                        Err(err) => {
-                                            self.status_message =
-                                                format!("Cloud sign-in failed: {err:#}")
-                                        }
+                                    if self.cloud_sign_in_rx.is_some() {
+                                        self.status_message =
+                                            "Sign-in already in progress — finish in your browser."
+                                                .into();
+                                    } else {
+                                        let backend = backend.clone();
+                                        let (tx, rx) = mpsc::channel();
+                                        self.cloud_sign_in_rx = Some(rx);
+                                        self.status_message =
+                                            "Opening browser to sign in — leave LuxSync open…"
+                                                .into();
+                                        std::thread::spawn(move || {
+                                            let msg = backend.sign_in().map(|()| {
+                                                "Signed in to LuxSync Cloud.".to_string()
+                                            });
+                                            let _ = tx.send(
+                                                msg.map_err(|err| format!("{err:#}")),
+                                            );
+                                        });
                                     }
                                 }
                             });
@@ -1147,6 +1203,7 @@ impl eframe::App for LuxSyncApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.poll_cloud_sign_in(&ctx);
         self.tick_auto_sync(&ctx);
         self.tick_autostart_check(&ctx);
         self.show_dialogs(&ctx);
@@ -1199,8 +1256,13 @@ impl eframe::App for LuxSyncApp {
                     FilterTab::Ignored,
                     FilterTab::All,
                 ] {
-                    let count = self.count_for_status(tab);
-                    ui.selectable_value(&mut self.filter, tab, format!("{} ({count})", tab.label()));
+                    let label = match tab {
+                        FilterTab::New | FilterTab::Missing => {
+                            format!("{} ({})", tab.label(), self.count_for_status(tab))
+                        }
+                        _ => tab.label().to_string(),
+                    };
+                    ui.selectable_value(&mut self.filter, tab, label);
                 }
             });
             ui.horizontal_wrapped(|ui| {

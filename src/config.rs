@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -41,6 +42,9 @@ pub struct AppConfig {
     /// How often to auto-refresh after the initial post-startup sync.
     #[serde(default)]
     pub sync_frequency: SyncFrequency,
+    /// Last time the LuxSync GUI was opened on this machine (local only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ui_open_at: Option<DateTime<Utc>>,
 }
 
 impl Default for AppConfig {
@@ -51,6 +55,7 @@ impl Default for AppConfig {
             sync_path: None,
             launch_at_startup: false,
             sync_frequency: SyncFrequency::Daily,
+            last_ui_open_at: None,
         }
     }
 }

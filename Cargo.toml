@@ -6,6 +6,29 @@ description = "Sync installed Linux software across machines"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/BenKlingner/LuxSync"
+authors = ["Ben Klingner"]
+
+[package.metadata.deb]
+name = "luxsync"
+section = "utils"
+priority = "optional"
+maintainer = "Ben Klingner"
+depends = "$auto"
+extended-description = """\
+LuxSync syncs installed Linux software (apt, snap, flatpak) across machines \
+using a shared JSON sync file. Includes a desktop GUI plus scan/diff CLI \
+commands."""
+assets = [
+    ["target/release/luxsync", "usr/bin/", "755"],
+    ["packaging/luxsync.desktop", "usr/share/applications/", "644"],
+    ["packaging/icons/hicolor/16x16/apps/luxsync.png", "usr/share/icons/hicolor/16x16/apps/", "644"],
+    ["packaging/icons/hicolor/32x32/apps/luxsync.png", "usr/share/icons/hicolor/32x32/apps/", "644"],
+    ["packaging/icons/hicolor/48x48/apps/luxsync.png", "usr/share/icons/hicolor/48x48/apps/", "644"],
+    ["packaging/icons/hicolor/64x64/apps/luxsync.png", "usr/share/icons/hicolor/64x64/apps/", "644"],
+    ["packaging/icons/hicolor/128x128/apps/luxsync.png", "usr/share/icons/hicolor/128x128/apps/", "644"],
+    ["packaging/icons/hicolor/256x256/apps/luxsync.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
+    ["packaging/icons/hicolor/512x512/apps/luxsync.png", "usr/share/icons/hicolor/512x512/apps/", "644"],
+]
 
 [features]
 default = []

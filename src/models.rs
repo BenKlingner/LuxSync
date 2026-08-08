@@ -164,9 +164,9 @@ pub struct ScannedPackage {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackageStatus {
-    /// First-time discovery in sync; not yet acknowledged/ignored on this machine.
+    /// First seen since this machine last opened LuxSync (and not acknowledged).
     New,
-    /// Present on other machines, missing here (and not ignored).
+    /// Present on other machines, not installed here (and not ignored / not New).
     Missing,
     /// Installed here, but another machine has a newer version.
     UpdateAvailable,

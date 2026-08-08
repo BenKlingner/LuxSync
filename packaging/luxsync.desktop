@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=LuxSync
+GenericName=Package Sync
+Comment=Sync installed Linux software across machines
+Exec=luxsync
+Icon=luxsync
+Terminal=false
+Categories=System;PackageManager;
+Keywords=sync;packages;apt;flatpak;snap;software;
+StartupNotify=true
+StartupWMClass=LuxSync

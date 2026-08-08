@@ -122,6 +122,8 @@ pub fn merge_scan(
                 last_seen: now,
             },
         );
+        // Anything installed here is acknowledged so it does not sit in New.
+        entry.acknowledged_by.insert(machine_id);
     }
 
     // Remove packages that no machine has anymore.

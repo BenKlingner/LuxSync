@@ -1,4 +1,9 @@
 /target/
+/dist/
+/packaging/AppDir/
+/packaging/icons/
+/packaging/.cache/
+*.AppImage
 **/*.rs.bk
 .idea/
 .vscode/
